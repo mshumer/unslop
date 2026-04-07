@@ -2,6 +2,14 @@
 
 Empirically detect the repetitive defaults a model falls back on, then turn those findings into a reusable instruction file that makes future outputs less generic.
 
+## Install via Claude Code Plugin Marketplace
+
+```
+/plugin install github:mshumer/unslop
+```
+
+This installs the `unslop` skill into Claude Code. The skill stays in sync with repo updates automatically.
+
 ## Send This To Your Agent
 
 Copy and send this sentence:
