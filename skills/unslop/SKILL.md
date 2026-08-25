@@ -11,12 +11,13 @@ Use this repo to generate a domain-specific profile that removes repetitive AI d
 
 1. Clone `https://github.com/mshumer/unslop` if the repo is not already present.
 2. Enter the repo root and use a Python virtual environment.
-3. Decide whether the job is `text` or `visual`.
+3. Choose the provider. Claude Code is the default and must be installed. To use GitHub Copilot CLI instead, confirm it is installed and authenticated, then pass `--provider copilot`.
+4. Decide whether the job is `text` or `visual`.
    Text: writing, emails, essays, tutorials, copy, code explanations.
    Visual: websites, landing pages, HTML pages, UI mockups.
-4. Install Playwright only for visual runs:
+5. Install Playwright only for visual runs:
    `pip install playwright && playwright install chromium`
-5. Run the tool:
+6. Run the tool:
    `python3 unslop.py --domain "<domain>"`
    `python3 unslop.py --domain "<domain>" --type visual --count 20 --concurrency 3`
 

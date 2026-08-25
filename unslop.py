@@ -2,8 +2,8 @@
 """
 unslop: Empirically detect and eliminate AI output patterns.
 
-Uses Claude Code to generate samples, identify repetitive patterns ("slop"),
-and produce a skill file that eliminates them.
+Uses Claude Code or GitHub Copilot CLI to generate samples, identify repetitive
+patterns ("slop"), and produce a skill file that eliminates them.
 
 Usage:
   python unslop.py --domain "blog writing"
@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -30,13 +31,36 @@ DEFAULT_CONCURRENCY = 5
 DEFAULT_TIMEOUT = 600
 DEFAULT_RETRIES = 1
 DEFAULT_ANALYSIS_TIMEOUT = 1800
+DEFAULT_PROVIDER = "claude"
+
+PROVIDER_DISPLAY_NAMES = {
+    "copilot": "GitHub Copilot CLI",
+    "claude": "Claude Code",
+}
+PROVIDER_INSTALL_HINTS = {
+    "copilot": "Install GitHub Copilot CLI: https://docs.github.com/copilot/how-tos/copilot-cli",
+    "claude": "Install Claude Code: npm install -g @anthropic-ai/claude-code",
+}
+PROVIDER_EFFORTS = {
+    "copilot": {"none", "minimal", "low", "medium", "high", "xhigh", "max"},
+    "claude": {"low", "medium", "high", "max"},
+}
 
 
 @dataclass(frozen=True)
-class ClaudeConfig:
+class AgentConfig:
+    provider: str = DEFAULT_PROVIDER
     model: str | None = None
     effort: str | None = None
     timeout: int = DEFAULT_TIMEOUT
+
+    @property
+    def executable(self) -> str:
+        return self.provider
+
+    @property
+    def display_name(self) -> str:
+        return PROVIDER_DISPLAY_NAMES[self.provider]
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -220,7 +244,7 @@ class LiveSpinner:
         self.ui.line(f"  {self.ui.icon(tone)} {label} {elapsed}")
 
 
-class LiveClaudeFeed:
+class LiveAgentFeed:
     def __init__(self, ui: TerminalUI, message: str):
         self.ui = ui
         self.message = message
@@ -240,6 +264,11 @@ class LiveClaudeFeed:
             "Edit": "editing files",
             "WebFetch": "fetching pages",
             "WebSearch": "searching the web",
+            "view": "reading files",
+            "glob": "listing files",
+            "rg": "searching files",
+            "apply_patch": "editing files",
+            "bash": "running a command",
         }
         return labels.get(name, f"using {name}")
 
@@ -269,7 +298,34 @@ class LiveClaudeFeed:
 
     def handle(self, packet: dict) -> None:
         packet_type = packet.get("type")
-        if packet_type == "stream_event":
+        if packet_type == "assistant.message_start":
+            self.phase = "thinking"
+            self.detail = ""
+            self.preview = ""
+        elif packet_type == "assistant.message_delta":
+            self.phase = "drafting output"
+            data = packet.get("data", {})
+            content = data.get("deltaContent")
+            if isinstance(content, str):
+                self._set_preview(self.preview + content)
+        elif packet_type == "assistant.message":
+            self.phase = "drafting output"
+            data = packet.get("data", {})
+            content = data.get("content")
+            if isinstance(content, str):
+                self._set_preview(content)
+        elif packet_type == "tool.execution_start":
+            data = packet.get("data", {})
+            self.phase = self._tool_phase(data.get("toolName", "tool"))
+            self.detail = self._tool_detail(data.get("arguments"))
+            self.preview = ""
+        elif packet_type == "tool.execution_complete":
+            self.phase = "processing results"
+            self.detail = ""
+        elif packet_type in {"assistant.turn_end", "assistant.idle", "result"}:
+            self.phase = "finishing"
+            self.detail = ""
+        elif packet_type == "stream_event":
             event = packet.get("event", {})
             event_type = event.get("type")
             if event_type == "message_start":
@@ -315,9 +371,6 @@ class LiveClaudeFeed:
                     self._set_preview(block.get("text", ""))
         elif packet_type == "user" and packet.get("tool_use_result"):
             self.phase = "processing results"
-        elif packet_type == "result":
-            self.phase = "finishing"
-            self.detail = ""
 
     async def _animate(self) -> None:
         i = 0
@@ -368,17 +421,24 @@ async def run_with_spinner(message: str, work, success_msg: str | None = None):
     return result
 
 
-async def run_claude_with_updates(
+async def run_agent_with_updates(
     message: str,
     prompt: str,
     cwd: str | None = None,
-    config: ClaudeConfig | None = None,
+    config: AgentConfig | None = None,
     success_msg: str | None = None,
+    allow_read_tools: bool = False,
 ):
-    feed = LiveClaudeFeed(UI, message)
+    feed = LiveAgentFeed(UI, message)
     await feed.start()
     try:
-        result = await claude(prompt, cwd=cwd, config=config, stream_handler=feed.handle)
+        result = await agent(
+            prompt,
+            cwd=cwd,
+            config=config,
+            stream_handler=feed.handle,
+            allow_read_tools=allow_read_tools,
+        )
     except Exception:
         await feed.stop(success=False, detail=f"{message} failed")
         raise
@@ -394,22 +454,218 @@ def log_step(step: int, total: int, msg: str):
     UI.step(step, total, msg)
 
 
-# ── Claude Code Interface ─────────────────────────────────────────────────
+# ── Agent CLI Interface ───────────────────────────────────────────────────
 
-async def claude(
+async def agent(
     prompt: str,
     cwd: str | None = None,
-    config: ClaudeConfig | None = None,
+    config: AgentConfig | None = None,
+    stream_handler=None,
+    allow_read_tools: bool = False,
+    model_handler=None,
+) -> str:
+    """Run a prompt through the configured agent CLI and return its response."""
+    config = config or AgentConfig()
+    if config.provider == "copilot":
+        return await _run_copilot(
+            prompt,
+            cwd,
+            config,
+            stream_handler,
+            allow_read_tools,
+            model_handler,
+        )
+    if config.provider == "claude":
+        return await _run_claude(
+            prompt,
+            cwd,
+            config,
+            stream_handler,
+        )
+    raise ValueError(f"Unsupported agent provider: {config.provider}")
+
+
+async def _read_jsonl_process(
+    proc: asyncio.subprocess.Process,
+    timeout: int,
+    command_label: str,
+    packet_handler,
+) -> bytes:
+    stderr_task = asyncio.create_task(proc.stderr.read())
+    deadline = time.monotonic() + timeout
+    buffer = bytearray()
+
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+
+            chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=remaining)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            while True:
+                newline_at = buffer.find(b"\n")
+                if newline_at < 0:
+                    break
+                raw_line = bytes(buffer[:newline_at])
+                del buffer[: newline_at + 1]
+                _handle_jsonl_line(raw_line, packet_handler)
+
+        if buffer:
+            _handle_jsonl_line(bytes(buffer), packet_handler)
+
+        remaining = deadline - time.monotonic()
+        if proc.returncode is None:
+            await asyncio.wait_for(proc.wait(), timeout=max(0.1, remaining))
+        return await asyncio.wait_for(
+            stderr_task,
+            timeout=max(0.1, deadline - time.monotonic()),
+        )
+    except asyncio.TimeoutError:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stderr_task.cancel()
+        try:
+            await stderr_task
+        except BaseException:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except Exception:
+            pass
+        raise RuntimeError(f"{command_label} timed out after {timeout}s")
+
+
+def _handle_jsonl_line(raw_line: bytes, packet_handler) -> None:
+    decoded = raw_line.decode(errors="replace").strip()
+    if not decoded:
+        return
+    try:
+        packet = json.loads(decoded)
+    except json.JSONDecodeError:
+        return
+    if isinstance(packet, dict):
+        packet_handler(packet)
+
+
+async def _run_copilot(
+    prompt: str,
+    cwd: str | None,
+    config: AgentConfig,
+    stream_handler=None,
+    allow_read_tools: bool = False,
+    model_handler=None,
+) -> str:
+    cmd = [
+        "copilot",
+        "--allow-all-tools",
+        (
+            "--available-tools=view,glob,rg"
+            if allow_read_tools
+            else "--available-tools="
+        ),
+        "--disable-builtin-mcps",
+        "--no-auto-update",
+        "--no-custom-instructions",
+        "--output-format",
+        "json",
+        "--stream",
+        "on" if stream_handler else "off",
+    ]
+    if config.model:
+        cmd.extend(["--model", config.model])
+    if config.effort:
+        cmd.extend(["--effort", config.effort])
+    cmd.extend(["-p", prompt])
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=cwd or os.getcwd(),
+        start_new_session=True,
+    )
+
+    final_result = ""
+    text_chunks: list[str] = []
+    result_exit_code: int | None = None
+    result_error = ""
+    actual_model = ""
+
+    def handle_packet(packet: dict) -> None:
+        nonlocal final_result, result_exit_code, result_error, actual_model
+        if stream_handler:
+            try:
+                stream_handler(packet)
+            except Exception:
+                pass
+
+        packet_type = packet.get("type")
+        data = packet.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
+
+        if packet_type in {
+            "model.turn_started",
+            "model.call_start",
+            "model.model_call_started",
+        }:
+            model = data.get("model")
+            if isinstance(model, str) and model:
+                actual_model = model
+        elif packet_type == "assistant.message":
+            content = data.get("content")
+            if isinstance(content, str):
+                final_result = content
+        elif packet_type == "assistant.message_delta":
+            content = data.get("deltaContent")
+            if isinstance(content, str):
+                text_chunks.append(content)
+        elif packet_type == "model.response" and not final_result:
+            response = data.get("response", {})
+            if isinstance(response, dict):
+                content = response.get("content")
+                if isinstance(content, str):
+                    final_result = content
+        elif packet_type == "result":
+            result_data = data or packet
+            exit_code = result_data.get("exitCode")
+            if isinstance(exit_code, int):
+                result_exit_code = exit_code
+            error = result_data.get("error")
+            if isinstance(error, str):
+                result_error = error
+
+    stderr = await _read_jsonl_process(
+        proc,
+        config.timeout,
+        "copilot -p",
+        handle_packet,
+    )
+
+    if proc.returncode != 0 or result_exit_code not in {None, 0}:
+        exit_code = proc.returncode if proc.returncode != 0 else result_exit_code
+        err = stderr.decode().strip() or result_error or "unknown error"
+        raise RuntimeError(f"copilot -p failed (exit {exit_code}): {err}")
+    if model_handler and actual_model:
+        model_handler(actual_model)
+    return (final_result or "".join(text_chunks)).strip()
+
+
+async def _run_claude(
+    prompt: str,
+    cwd: str | None,
+    config: AgentConfig,
     stream_handler=None,
 ) -> str:
-    """Run a prompt through `claude -p` and return the response."""
-    config = config or ClaudeConfig()
     cmd = ["claude", "-p"]
     if stream_handler:
         cmd.extend(
             [
-                "--permission-mode",
-                "acceptEdits",
                 "--verbose",
                 "--output-format",
                 "stream-json",
@@ -430,107 +686,68 @@ async def claude(
         start_new_session=True,
     )
 
-    stderr_task: asyncio.Task | None = None
-    try:
-        if not stream_handler:
+    if not stream_handler:
+        try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=config.timeout)
-            if proc.returncode != 0:
-                err = stderr.decode().strip()
-                raise RuntimeError(f"claude -p failed (exit {proc.returncode}): {err}")
-            return stdout.decode().strip()
-
-        stderr_task = asyncio.create_task(proc.stderr.read())
-        deadline = time.monotonic() + config.timeout
-        final_result = ""
-        text_chunks: list[str] = []
-        permission_denials: list[dict] = []
-
-        def handle_packet(packet: dict) -> None:
-            nonlocal final_result
+        except asyncio.TimeoutError:
             try:
-                stream_handler(packet)
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
             except Exception:
                 pass
+            raise RuntimeError(f"claude -p timed out after {config.timeout}s")
+        if proc.returncode != 0:
+            err = stderr.decode().strip()
+            raise RuntimeError(f"claude -p failed (exit {proc.returncode}): {err}")
+        return stdout.decode().strip()
 
-            packet_type = packet.get("type")
-            if packet_type == "assistant":
-                message = packet.get("message", {})
-                for block in message.get("content", []):
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        text = block.get("text", "")
-                        if text:
-                            final_result = text
-            elif packet_type == "stream_event":
-                event = packet.get("event", {})
-                if event.get("type") == "content_block_delta":
-                    delta = event.get("delta", {})
-                    if delta.get("type") == "text_delta":
-                        text_chunks.append(delta.get("text", ""))
-            elif packet_type == "result":
-                result = packet.get("result")
-                if isinstance(result, str) and result:
-                    final_result = result
-                denials = packet.get("permission_denials")
-                if isinstance(denials, list):
-                    permission_denials.extend(d for d in denials if isinstance(d, dict))
+    final_result = ""
+    text_chunks: list[str] = []
+    permission_denials: list[dict] = []
 
-        def handle_line(raw_line: bytes) -> None:
-            decoded = raw_line.decode(errors="replace").strip()
-            if not decoded:
-                return
-            try:
-                packet = json.loads(decoded)
-            except json.JSONDecodeError:
-                return
-            handle_packet(packet)
-
-        buffer = bytearray()
-
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise asyncio.TimeoutError
-
-            chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=remaining)
-            if not chunk:
-                break
-            buffer.extend(chunk)
-            while True:
-                newline_at = buffer.find(b"\n")
-                if newline_at < 0:
-                    break
-                raw_line = bytes(buffer[:newline_at])
-                del buffer[: newline_at + 1]
-                handle_line(raw_line)
-
-        if buffer:
-            handle_line(bytes(buffer))
-
-        remaining = deadline - time.monotonic()
-        if proc.returncode is None:
-            await asyncio.wait_for(proc.wait(), timeout=max(0.1, remaining))
-        stderr = await asyncio.wait_for(stderr_task, timeout=max(0.1, deadline - time.monotonic()))
-    except asyncio.TimeoutError:
+    def handle_packet(packet: dict) -> None:
+        nonlocal final_result
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        if stderr_task:
-            stderr_task.cancel()
-            try:
-                await stderr_task
-            except BaseException:
-                pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
+            stream_handler(packet)
         except Exception:
             pass
-        raise RuntimeError(f"claude -p timed out after {config.timeout}s")
+
+        packet_type = packet.get("type")
+        if packet_type == "assistant":
+            message = packet.get("message", {})
+            for block in message.get("content", []):
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text = block.get("text", "")
+                    if text:
+                        final_result = text
+        elif packet_type == "stream_event":
+            event = packet.get("event", {})
+            if event.get("type") == "content_block_delta":
+                delta = event.get("delta", {})
+                if delta.get("type") == "text_delta":
+                    text_chunks.append(delta.get("text", ""))
+        elif packet_type == "result":
+            result = packet.get("result")
+            if isinstance(result, str) and result:
+                final_result = result
+            denials = packet.get("permission_denials")
+            if isinstance(denials, list):
+                permission_denials.extend(d for d in denials if isinstance(d, dict))
+
+    stderr = await _read_jsonl_process(
+        proc,
+        config.timeout,
+        "claude -p",
+        handle_packet,
+    )
 
     if proc.returncode != 0:
         err = stderr.decode().strip()
         raise RuntimeError(f"claude -p failed (exit {proc.returncode}): {err}")
-    if stream_handler and permission_denials:
+    if permission_denials:
         denial = permission_denials[-1]
         tool_name = denial.get("tool_name", "tool")
         tool_input = denial.get("tool_input", {})
@@ -541,16 +758,17 @@ async def claude(
     return (final_result or "".join(text_chunks)).strip()
 
 
-async def claude_batch(
+async def agent_batch(
     prompts: list[str],
     concurrency: int,
     cwd: str | None = None,
     label: str = "sample",
-    config: ClaudeConfig | None = None,
+    config: AgentConfig | None = None,
     retries: int = DEFAULT_RETRIES,
     on_success=None,
+    on_model=None,
 ) -> dict[int, str]:
-    """Run many `claude -p` calls with bounded concurrency."""
+    """Run many agent CLI calls with bounded concurrency."""
     sem = asyncio.Semaphore(concurrency)
     total = len(prompts)
     done = 0
@@ -562,7 +780,16 @@ async def claude_batch(
             last_exc: Exception | None = None
             for attempt in range(1, retries + 2):
                 try:
-                    result = await claude(prompt, cwd=cwd, config=config)
+                    result = await agent(
+                        prompt,
+                        cwd=cwd,
+                        config=config,
+                        model_handler=(
+                            (lambda model: on_model(idx, model))
+                            if on_model
+                            else None
+                        ),
+                    )
                     if on_success:
                         on_success(idx, result)
                     done += 1
@@ -593,24 +820,66 @@ async def claude_batch(
     return {i: text for i, text in results if text}
 
 
+def generated_result_paths(out: Path) -> list[Path]:
+    return [
+        out / "analysis.md",
+        out / "skill.md",
+        out / "before-after" / "test-prompt.txt",
+        out / "before-after" / "before.md",
+        out / "before-after" / "before.html",
+        out / "before-after" / "before.png",
+        out / "before-after" / "after.md",
+        out / "before-after" / "after.html",
+        out / "before-after" / "after.png",
+    ]
+
+
+def invalidate_derived_outputs(out: Path) -> int:
+    generated_paths = generated_result_paths(out)
+    screenshots = out / "screenshots"
+    if screenshots.exists():
+        generated_paths.extend(sorted(screenshots.glob("sample_*.png")))
+
+    removed = 0
+    for path in generated_paths:
+        if path.exists():
+            path.unlink()
+            removed += 1
+    return removed
+
+
 # ── Step 1: Generate Prompts ──────────────────────────────────────────────
 
 async def step_generate_prompts(
     domain: str,
     count: int,
     out: Path,
-    config: ClaudeConfig,
+    config: AgentConfig,
 ) -> list[str]:
     prompts_path = out / "prompts.json"
-    if prompts_path.exists():
+    prompts_manifest_path = out / ".unslop-prompts.json"
+    expected_manifest = {
+        "version": 1,
+        "domain": domain,
+        "count": count,
+    }
+    if prompts_path.exists() and prompts_manifest_path.exists():
         try:
             existing = json.loads(prompts_path.read_text())
-            if isinstance(existing, list) and len(existing) == count and all(isinstance(p, str) for p in existing):
+            manifest = json.loads(prompts_manifest_path.read_text())
+            if (
+                manifest == expected_manifest
+                and isinstance(existing, list)
+                and len(existing) == count
+                and all(isinstance(p, str) for p in existing)
+            ):
                 log(f"Reusing existing prompts.json with {len(existing)} prompts", indent=1)
                 return existing
-            log("Existing prompts.json does not match the requested count; regenerating.", indent=1)
+            log("Existing prompts.json does not match the requested run; regenerating.", indent=1)
         except Exception:
             log("Existing prompts.json could not be parsed; regenerating.", indent=1)
+    elif prompts_path.exists():
+        log("Existing prompts.json has no matching run metadata; regenerating.", indent=1)
 
     prompt = f"""Generate exactly {count} diverse, realistic prompts for the domain: "{domain}"
 
@@ -625,8 +894,8 @@ Vary across these dimensions:
 Output ONLY a valid JSON array of strings. No markdown fences, no commentary."""
 
     raw = await run_with_spinner(
-        "Asking Claude for a prompt set",
-        claude(prompt, config=config),
+        f"Asking {config.display_name} for a prompt set",
+        agent(prompt, config=config),
         success_msg="Prompt set ready",
     )
 
@@ -637,6 +906,7 @@ Output ONLY a valid JSON array of strings. No markdown fences, no commentary."""
 
     prompts = json.loads(m.group())
     prompts_path.write_text(json.dumps(prompts, indent=2))
+    prompts_manifest_path.write_text(json.dumps(expected_manifest, indent=2))
     log(f"Generated {len(prompts)} prompts → prompts.json", indent=1)
     return prompts
 
@@ -649,13 +919,66 @@ async def step_run_samples(
     dtype: str,
     concurrency: int,
     out: Path,
-    config: ClaudeConfig,
+    config: AgentConfig,
     retries: int,
-) -> None:
+) -> AgentConfig:
     samples = out / "samples"
     samples.mkdir(exist_ok=True)
 
     ext = ".html" if dtype == "visual" else ".md"
+    prompts_digest = hashlib.sha256(
+        json.dumps(prompts, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+    samples_manifest_path = samples / ".unslop-run.json"
+    manifest_base = {
+        "version": 2,
+        "domain": domain,
+        "type": dtype,
+        "provider": config.provider,
+        "requested_model": config.model,
+        "effort": config.effort,
+        "prompts_sha256": prompts_digest,
+    }
+    cached_manifest = {}
+    manifest_matches = False
+    if samples_manifest_path.exists():
+        try:
+            candidate = json.loads(samples_manifest_path.read_text())
+            if isinstance(candidate, dict):
+                cached_manifest = candidate
+        except Exception:
+            pass
+    effective_config = config
+    base_matches = all(
+        cached_manifest.get(key) == value
+        for key, value in manifest_base.items()
+    )
+    cached_model = cached_manifest.get("resolved_model")
+    if (
+        base_matches
+        and config.model != "auto"
+        and isinstance(cached_model, str)
+        and cached_model
+    ):
+        effective_config = replace(config, model=cached_model)
+        manifest_matches = True
+
+    if not manifest_matches:
+        removed_derived = invalidate_derived_outputs(out)
+        incompatible_samples = sorted(samples.glob("sample_*.md")) + sorted(samples.glob("sample_*.html"))
+        for path in incompatible_samples:
+            path.unlink()
+        if incompatible_samples:
+            log(
+                f"Removed {len(incompatible_samples)} cached samples from a different run.",
+                indent=1,
+            )
+        if removed_derived:
+            log(
+                f"Removed {removed_derived} derived files from a different run.",
+                indent=1,
+            )
+
     expected_sample_names = {f"sample_{i:04d}{ext}" for i in range(len(prompts))}
     stale_samples = [
         path
@@ -703,12 +1026,21 @@ async def step_run_samples(
                     dest.write_text(normalized_existing)
                 continue
             log(f"Ignoring invalid existing {dest.name}; regenerating.", indent=1)
+            dest.unlink()
 
         pending_indices.append(i)
         pending_prompts.append(prompt)
 
     if existing:
         log(f"Reusing {len(existing)} existing samples from ./samples/", indent=1)
+
+    if pending_prompts:
+        removed_derived = invalidate_derived_outputs(out)
+        if removed_derived:
+            log(
+                f"Removed {removed_derived} derived files before regenerating samples.",
+                indent=1,
+            )
 
     def save_pending_result(batch_idx: int, content: str) -> None:
         sample_idx = pending_indices[batch_idx]
@@ -718,24 +1050,69 @@ async def step_run_samples(
             dest.write_text(normalized)
 
     results = dict(existing)
+    observed_models: set[str] = set()
     if pending_prompts:
-        batch_results = await claude_batch(
+        batch_results = await agent_batch(
             pending_prompts,
             concurrency,
             label="sample",
-            config=config,
+            config=effective_config,
             retries=retries,
             on_success=save_pending_result,
+            on_model=lambda _idx, model: observed_models.add(model),
         )
         for batch_idx, content in batch_results.items():
             normalized = normalize_content(content)
             if normalized:
                 results[pending_indices[batch_idx]] = normalized
 
+    if (
+        existing
+        and observed_models
+        and effective_config.model
+        and observed_models != {effective_config.model}
+    ):
+        for path in sorted(samples.glob("sample_*.md")) + sorted(samples.glob("sample_*.html")):
+            path.unlink()
+        samples_manifest_path.unlink(missing_ok=True)
+        invalidate_derived_outputs(out)
+        used_models = ", ".join(sorted(observed_models))
+        raise RuntimeError(
+            "Provider model changed while resuming cached samples "
+            f"(expected {effective_config.model}, used {used_models}). "
+            "The mixed sample cache was removed; rerun to regenerate it."
+        )
+
     if len(results) != len(prompts):
         log(f"Saved {len(results)} of {len(prompts)} samples to ./samples/", indent=1)
     else:
         log(f"Saved {len(results)} samples to ./samples/", indent=1)
+
+    resolved_model = None
+    if config.model != "auto":
+        if len(observed_models) == 1:
+            resolved_model = next(iter(observed_models))
+        elif not observed_models and effective_config.model:
+            resolved_model = effective_config.model
+        elif not observed_models and config.model:
+            resolved_model = config.model
+
+    if resolved_model:
+        effective_config = replace(config, model=resolved_model)
+        if resolved_model != config.model:
+            log(f"Pinned provider model for this output: {resolved_model}", indent=1)
+    elif len(observed_models) > 1:
+        log(
+            "WARNING: Multiple models generated samples; sample caching is disabled.",
+            indent=1,
+        )
+
+    final_manifest = {
+        **manifest_base,
+        "resolved_model": resolved_model,
+    }
+    samples_manifest_path.write_text(json.dumps(final_manifest, indent=2))
+    return effective_config
 
 
 # ── Step 3: Render Screenshots ───────────────────────────────────────────
@@ -772,10 +1149,11 @@ async def step_render_screenshots(out: Path) -> None:
         page = await browser.new_page(viewport={"width": 1280, "height": 900})
 
         for i, f in enumerate(html_files):
+            dest = screenshots / f"{f.stem}.png"
+            dest.unlink(missing_ok=True)
             try:
                 await page.goto(f"file://{f.absolute()}")
                 await page.wait_for_timeout(1500)
-                dest = screenshots / f"{f.stem}.png"
                 await page.screenshot(path=str(dest), full_page=True)
                 UI.progress(i + 1, len(html_files), "shot", i, "ok", started_at, detail=dest.name)
             except Exception as exc:
@@ -786,12 +1164,14 @@ async def step_render_screenshots(out: Path) -> None:
 
 # ── Step 4: Analyze Patterns ─────────────────────────────────────────────
 
-async def step_analyze(out: Path, domain: str, dtype: str, expected_count: int, config: ClaudeConfig) -> None:
+async def step_analyze(out: Path, domain: str, dtype: str, expected_count: int, config: AgentConfig) -> None:
+    for path in generated_result_paths(out):
+        path.unlink(missing_ok=True)
+
     ext = "*.html" if dtype == "visual" else "*.md"
     actual_count = len(list((out / "samples").glob(ext)))
     if actual_count == 0:
-        log("ERROR: No samples were generated, so analysis cannot run.", indent=1)
-        return
+        raise RuntimeError("No samples were generated, so analysis cannot run.")
 
     if actual_count != expected_count:
         log(
@@ -824,7 +1204,8 @@ Do this:
    and what makes it repetitive.
 5. Quantify. For each pattern, count how many of the {actual_count} samples exhibit it.
 
-Write your full analysis to ./analysis.md"""
+Return your full analysis as the response. Do not edit files and do not add a
+preamble about the task."""
     else:
         prompt = f"""You are an expert writing pattern analyst. Your job is to find "slop" —
 repetitive phrases, structures, and stylistic habits showing an AI falling back on defaults.
@@ -848,30 +1229,38 @@ Do this:
 4. Quantify. For each pattern, count how many of the {actual_count} samples use it.
 5. Look for subtle patterns too — not just obvious phrases but deeper structural habits.
 
-Write your full analysis to ./analysis.md"""
+Return your full analysis as the response. Do not edit files and do not add a
+preamble about the task."""
 
-    log("Claude is reading every sample and screenshot.", indent=1)
-    await run_claude_with_updates(
+    analysis_path = out / "analysis.md"
+    log(f"{config.display_name} is reading every sample and screenshot.", indent=1)
+    analysis = await run_agent_with_updates(
         "Analyzing patterns across the full sample set",
         prompt,
         cwd=str(out),
         config=config,
         success_msg="Analysis draft ready",
+        allow_read_tools=True,
     )
 
-    if (out / "analysis.md").exists():
-        log("Analysis complete → analysis.md", indent=1)
-    else:
-        log("WARNING: analysis.md was not created. The analysis step may have failed.", indent=1)
+    if not analysis.strip():
+        raise RuntimeError("The analysis step completed without returning an analysis.")
+    analysis_path.write_text(analysis.rstrip() + "\n")
+    log("Analysis complete → analysis.md", indent=1)
 
 
 # ── Step 5: Generate Skill File ──────────────────────────────────────────
 
-async def step_generate_skill(out: Path, domain: str, config: ClaudeConfig) -> None:
-    prompt = f"""Read ./analysis.md in this directory.
+async def step_generate_skill(out: Path, domain: str, config: AgentConfig) -> None:
+    analysis_path = out / "analysis.md"
+    if not analysis_path.exists():
+        raise RuntimeError("analysis.md is required before generating the unslop profile.")
 
-Based on those findings, create a skill file at ./skill.md that can be used as
-instructions to prevent the identified slop patterns in the domain "{domain}".
+    skill_path = out / "skill.md"
+    skill_path.unlink(missing_ok=True)
+    analysis = analysis_path.read_text()
+    prompt = f"""Use the analysis below to create a skill file that can be used
+as instructions to prevent the identified slop patterns in the domain "{domain}".
 
 Rules for the skill file:
 
@@ -893,20 +1282,26 @@ Rules for the skill file:
 
 6. The tone should be direct and terse — working instructions, not an essay.
 
-Write the file to ./skill.md"""
+Analysis:
 
-    await run_claude_with_updates(
+--- BEGIN ANALYSIS ---
+{analysis}
+--- END ANALYSIS ---
+
+Return ONLY the skill file contents. Do not use tools, edit files, or wrap the
+contents in a markdown code fence."""
+
+    skill = await run_agent_with_updates(
         "Generating the unslop profile",
         prompt,
-        cwd=str(out),
         config=config,
         success_msg="Skill draft ready",
     )
 
-    if (out / "skill.md").exists():
-        log("Skill file created → skill.md", indent=1)
-    else:
-        log("WARNING: skill.md was not created.", indent=1)
+    if not skill.strip():
+        raise RuntimeError("The profile step completed without returning a skill.")
+    skill_path.write_text(skill.rstrip() + "\n")
+    log("Skill file created → skill.md", indent=1)
 
 
 # ── Step 6: Before / After ──────────────────────────────────────────────
@@ -916,7 +1311,7 @@ async def step_before_after(
     prompts: list[str],
     domain: str,
     dtype: str,
-    config: ClaudeConfig,
+    config: AgentConfig,
 ) -> None:
     ba = out / "before-after"
     ba.mkdir(exist_ok=True)
@@ -940,7 +1335,7 @@ async def step_before_after(
 
     before = await run_with_spinner(
         "Generating vanilla comparison page",
-        claude(before_prompt, config=config),
+        agent(before_prompt, config=config),
         success_msg="Vanilla page ready",
     )
     if dtype == "visual":
@@ -956,7 +1351,7 @@ async def step_before_after(
 
     after = await run_with_spinner(
         "Generating unslop comparison page",
-        claude(after_prompt, config=config),
+        agent(after_prompt, config=config),
         success_msg="Unslop page ready",
     )
     if dtype == "visual":
@@ -992,31 +1387,37 @@ async def step_before_after(
 # ── CLI ───────────────────────────────────────────────────────────────────
 
 async def run(args: argparse.Namespace) -> None:
-    # Verify claude is installed
-    if not shutil.which("claude"):
-        print("Error: `claude` CLI not found.")
-        print("Install Claude Code: npm install -g @anthropic-ai/claude-code")
-        sys.exit(1)
-
-    out = Path(args.output or "unslop-output").resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    config = ClaudeConfig(
+    config = AgentConfig(
+        provider=args.provider,
         model=args.model,
         effort=args.effort,
         timeout=args.timeout,
     )
-    analysis_config = replace(config, timeout=max(args.analysis_timeout, args.timeout))
+    if config.effort and config.effort not in PROVIDER_EFFORTS[config.provider]:
+        supported = ", ".join(sorted(PROVIDER_EFFORTS[config.provider]))
+        print(f"Error: `{config.effort}` is not a supported effort for {config.display_name}.")
+        print(f"Choose one of: {supported}")
+        sys.exit(2)
+    if not shutil.which(config.executable):
+        print(f"Error: `{config.executable}` CLI not found.")
+        print(PROVIDER_INSTALL_HINTS[config.provider])
+        sys.exit(1)
+
+    out = Path(args.output or "unslop-output").resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    analysis_timeout = max(args.analysis_timeout, args.timeout)
 
     is_visual = args.type == "visual"
     total = 4 + (1 if is_visual else 0) + (0 if args.skip_comparison else 1)
 
     UI.banner("unslop")
     log(f"Domain:      {args.domain}")
+    log(f"Provider:    {config.display_name}")
     log(f"Type:        {args.type}")
     log(f"Samples:     {args.count}")
     log(f"Concurrency: {args.concurrency}")
     log(f"Timeout:     {args.timeout}s")
-    log(f"Analysis:    {analysis_config.timeout}s timeout")
+    log(f"Analysis:    {analysis_timeout}s timeout")
     if args.model:
         log(f"Model:       {args.model}")
     if args.effort:
@@ -1032,8 +1433,8 @@ async def run(args: argparse.Namespace) -> None:
 
     # 2 — Run samples
     step += 1
-    log_step(step, total, f"Run {len(prompts)} samples through Claude Code")
-    await step_run_samples(
+    log_step(step, total, f"Run {len(prompts)} samples through {config.display_name}")
+    config = await step_run_samples(
         prompts,
         args.domain,
         args.type,
@@ -1042,6 +1443,7 @@ async def run(args: argparse.Namespace) -> None:
         config,
         args.retries,
     )
+    analysis_config = replace(config, timeout=analysis_timeout)
 
     # 3 — Screenshots (visual only)
     if is_visual:
@@ -1073,8 +1475,8 @@ async def run(args: argparse.Namespace) -> None:
         log(f"Comparison:  {out / 'before-after/'}")
     UI.line("")
     log("To use the skill file:")
-    log("  • Claude Code: copy skill.md into your project and add it as a skill", indent=1)
-    log("  • CLAUDE.md: paste the contents into your CLAUDE.md", indent=1)
+    log("  • Copilot CLI: add skill.md as a skill or paste it into AGENTS.md", indent=1)
+    log("  • Claude Code: add skill.md as a skill or paste it into CLAUDE.md", indent=1)
     log("  • Any LLM: prepend the contents to your system prompt", indent=1)
     UI.line("")
 
@@ -1089,6 +1491,7 @@ examples:
   python unslop.py --domain "React landing pages" --type visual
   python unslop.py --domain "marketing emails" --count 20
   python unslop.py --domain "Python tutorials" --count 100 --concurrency 10
+  python unslop.py --domain "blog writing" --provider claude
         """,
     )
     parser.add_argument(
@@ -1100,24 +1503,30 @@ examples:
         help="text = writing/code/prose, visual = websites/HTML (default: text)",
     )
     parser.add_argument(
+        "--provider", choices=sorted(PROVIDER_DISPLAY_NAMES), default=DEFAULT_PROVIDER,
+        help=f"agent CLI to use (default: {DEFAULT_PROVIDER})",
+    )
+    parser.add_argument(
         "--count", type=int, default=DEFAULT_COUNT,
         help=f"number of samples to generate (default: {DEFAULT_COUNT})",
     )
     parser.add_argument(
         "--concurrency", type=int, default=DEFAULT_CONCURRENCY,
-        help=f"max parallel Claude Code calls (default: {DEFAULT_CONCURRENCY})",
+        help=f"max parallel agent CLI calls (default: {DEFAULT_CONCURRENCY})",
     )
     parser.add_argument(
         "--model", type=str, default=None,
-        help="Claude model alias/name to pass through (e.g. sonnet, opus)",
+        help="model name or alias to pass to the selected provider",
     )
     parser.add_argument(
-        "--effort", choices=["low", "medium", "high", "max"], default=None,
-        help="Claude effort level to pass through",
+        "--effort",
+        choices=["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        default=None,
+        help="reasoning effort to pass to the selected provider",
     )
     parser.add_argument(
         "--timeout", type=int, default=DEFAULT_TIMEOUT,
-        help=f"seconds to wait per Claude call before failing (default: {DEFAULT_TIMEOUT})",
+        help=f"seconds to wait per agent call before failing (default: {DEFAULT_TIMEOUT})",
     )
     parser.add_argument(
         "--analysis-timeout", type=int, default=DEFAULT_ANALYSIS_TIMEOUT,
@@ -1125,7 +1534,7 @@ examples:
     )
     parser.add_argument(
         "--retries", type=int, default=DEFAULT_RETRIES,
-        help=f"retries per failed Claude call (default: {DEFAULT_RETRIES})",
+        help=f"retries per failed sample generation call (default: {DEFAULT_RETRIES})",
     )
     parser.add_argument(
         "--output", type=str, default=None,
